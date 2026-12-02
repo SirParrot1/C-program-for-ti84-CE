@@ -11,7 +11,9 @@
  * means dy/dx = x - y. Angles follow the calculator's MODE setting.
  *
  * Keys
- *   Graph screen:  [window] edit settings   [clear] quit
+ *   Graph screen:  arrows pan   [+] zoom in   [-] zoom out
+ *                  [zoom] square the window
+ *                  [window] edit settings   [clear] quit
  *   Window screen: [up]/[down] move   0-9 . (-) type a value
  *                  [del] backspace   [clear] erase entry
  *                  [enter] next      [graph] draw
@@ -93,6 +95,24 @@
 #define COLOR_FIELD   4     /* slope lines */
 #define COLOR_SELECT  5     /* highlighted row in the window editor */
 #define COLOR_ERROR   6     /* error messages */
+#define COLOR_DIM     7     /* faded dots of the busy spinner */
+
+/* How far one arrow press moves the window, as a fraction of its
+ * width or height (0.25 = a quarter of the screen) */
+#define PAN_FRACTION  0.25f
+
+/* [+] divides the width and height of the window by this,
+ * [-] multiplies them by it. The centre stays put. */
+#define ZOOM_FACTOR   2.0f
+
+/* Smallest width or height allowed when zooming in. Much smaller
+ * and floats can't tell neighbouring grid points apart. */
+#define MIN_RANGE     0.001f
+
+/* Busy spinner: a ring of dots in the status bar, top right */
+#define SPIN_X        300   /* centre of the ring */
+#define SPIN_Y        15
+#define SPIN_DOTS     8
 
 /*
  *--------------------------------------
@@ -197,6 +217,12 @@ static void draw_field(const Window *w, const Grid *g);
 static void draw_graph(void);
 
 static void show_halt(const char *line1, const char *line2);
+static bool pan_window(Window *w, sk_key_t key);
+static bool square_window(Window *w);
+static bool zoom_window(Window *w, float factor);
+static void busy_begin(void);
+static void busy_step(void);
+static void busy_end(void);
 static const char *error_name(int err);
 
 /* window editor */
@@ -240,7 +266,9 @@ int main(void)
     {
         /* Rebuild the grid and field from the current settings */
         grid_init(&grid, &win, grid_cols, grid_rows);
+        busy_begin();
         int err = sample_field(&grid);
+        busy_end();
         if (err != 0)
         {
             /* Y1 can't be evaluated at all (e.g. a syntax error) */
@@ -251,18 +279,43 @@ int main(void)
 
         draw_graph();
 
-        /* Wait on the graph screen for [window] or [clear] */
+        /* Wait on the graph screen for an arrow, [window] or [clear] */
         sk_key_t key;
-        do
+        bool redraw = false;
+        while (!redraw)
         {
             key = wait_key();
-        } while (key != sk_Window && key != sk_Clear);
+            if (key == sk_Clear)
+            {
+                break;
+            }
+            else if (key == sk_Window)
+            {
+                window_editor();
+                redraw = true;
+            }
+            else if (key == sk_Zoom)
+            {
+                redraw = square_window(&win);
+            }
+            else if (key == sk_Add)
+            {
+                redraw = zoom_window(&win, 1.0f / ZOOM_FACTOR);   /* in  */
+            }
+            else if (key == sk_Sub)
+            {
+                redraw = zoom_window(&win, ZOOM_FACTOR);          /* out */
+            }
+            else
+            {
+                redraw = pan_window(&win, key);  /* false if not an arrow */
+            }
+        }
 
         if (key == sk_Clear)
         {
             break;
         }
-        window_editor();
     }
 
     /* Cleanup: give the user back their X and Y */
@@ -399,6 +452,7 @@ static int sample_field(const Grid *g)
                 m = NAN;
             }
             field[row][col] = slope_to_unit(m);
+            busy_step();        /* turn the spinner a little */
         }
     }
     return 0;
@@ -432,6 +486,7 @@ static void set_colors(void)
     gfx_palette[COLOR_FIELD]  = gfx_RGBTo1555(0, 0, 220);
     gfx_palette[COLOR_SELECT] = gfx_RGBTo1555(170, 200, 255);
     gfx_palette[COLOR_ERROR]  = gfx_RGBTo1555(200, 0, 0);
+    gfx_palette[COLOR_DIM]    = gfx_RGBTo1555(120, 120, 120);
 }
 
 /* Grey bar across the top of the screen with some text in it */
@@ -451,7 +506,9 @@ static void draw_frame(void)
 {
     gfx_SetClipRegion(0, 0, GFX_LCD_WIDTH, GFX_LCD_HEIGHT);
     gfx_FillScreen(COLOR_BORDER);
-    draw_status("dy/dx = Y1     [window] window  [clear] quit");
+    draw_status("");
+    gfx_PrintStringXY("arrows pan    [+] [-] zoom in / out", 6, 5);
+    gfx_PrintStringXY("[zoom] square   [window]   [clear] quit", 6, 18);
 
     gfx_SetColor(COLOR_WHITE);
     gfx_FillRectangle_NoClip(GRAPH_LEFT, GRAPH_TOP, GRAPH_W, GRAPH_H);
@@ -550,6 +607,162 @@ static void draw_graph(void)
     draw_axes(&win);
     draw_field(&win, &grid);
     gfx_SwapDraw();
+}
+
+/* ---- Panning ---- */
+
+/* Move the window one step in the arrow's direction.
+ * Returns true if it moved (so the graph needs redrawing). */
+static bool pan_window(Window *w, sk_key_t key)
+{
+    float dx = (w->x_max - w->x_min) * PAN_FRACTION;
+    float dy = (w->y_max - w->y_min) * PAN_FRACTION;
+    Window moved = *w;
+
+    switch (key)
+    {
+        case sk_Left:  moved.x_min -= dx; moved.x_max -= dx; break;
+        case sk_Right: moved.x_min += dx; moved.x_max += dx; break;
+        case sk_Up:    moved.y_min += dy; moved.y_max += dy; break;
+        case sk_Down:  moved.y_min -= dy; moved.y_max -= dy; break;
+        default:       return false;
+    }
+
+    /* Stay inside the range the window editor can show */
+    if (fabsf(moved.x_min) > VALUE_MAX || fabsf(moved.x_max) > VALUE_MAX ||
+        fabsf(moved.y_min) > VALUE_MAX || fabsf(moved.y_max) > VALUE_MAX)
+    {
+        return false;
+    }
+
+    *w = moved;
+    return true;
+}
+
+/* ---- Squaring ---- */
+
+/* Make one pixel cover the same distance in x and y, like ZSquare.
+ * The size of a pixel in each direction is
+ *     px_w = (x_max - x_min) / (GRAPH_W - 1)
+ *     px_h = (y_max - y_min) / (GRAPH_H - 1)
+ * The smaller one is stretched to match the larger, keeping the
+ * centre of the window where it is, so the view only gets bigger.
+ * Returns true if the window changed. */
+static bool square_window(Window *w)
+{
+    float px_w = (w->x_max - w->x_min) / (float)(GRAPH_W - 1);
+    float px_h = (w->y_max - w->y_min) / (float)(GRAPH_H - 1);
+    Window sq = *w;
+
+    if (px_w < px_h)
+    {
+        /* x is squashed: widen x to use px_h */
+        float centre = (w->x_min + w->x_max) / 2.0f;
+        float half = px_h * (float)(GRAPH_W - 1) / 2.0f;
+        sq.x_min = centre - half;
+        sq.x_max = centre + half;
+    }
+    else if (px_h < px_w)
+    {
+        /* y is squashed: make y taller to use px_w */
+        float centre = (w->y_min + w->y_max) / 2.0f;
+        float half = px_w * (float)(GRAPH_H - 1) / 2.0f;
+        sq.y_min = centre - half;
+        sq.y_max = centre + half;
+    }
+    else
+    {
+        return false;       /* already square */
+    }
+
+    /* Stay inside the range the window editor can show */
+    if (fabsf(sq.x_min) > VALUE_MAX || fabsf(sq.x_max) > VALUE_MAX ||
+        fabsf(sq.y_min) > VALUE_MAX || fabsf(sq.y_max) > VALUE_MAX)
+    {
+        return false;
+    }
+
+    *w = sq;
+    return true;
+}
+
+/* ---- Zooming ---- */
+
+/* Scale the window around its centre: factor < 1 zooms in,
+ * factor > 1 zooms out. Returns true if the window changed. */
+static bool zoom_window(Window *w, float factor)
+{
+    float cx = (w->x_min + w->x_max) / 2.0f;
+    float cy = (w->y_min + w->y_max) / 2.0f;
+    float half_w = (w->x_max - w->x_min) / 2.0f * factor;
+    float half_h = (w->y_max - w->y_min) / 2.0f * factor;
+    Window z = *w;
+
+    z.x_min = cx - half_w;
+    z.x_max = cx + half_w;
+    z.y_min = cy - half_h;
+    z.y_max = cy + half_h;
+
+    /* Don't zoom in so far that floats lose track, or out past
+     * the range the window editor can show */
+    if (2.0f * half_w < MIN_RANGE || 2.0f * half_h < MIN_RANGE)
+    {
+        return false;
+    }
+    if (fabsf(z.x_min) > VALUE_MAX || fabsf(z.x_max) > VALUE_MAX ||
+        fabsf(z.y_min) > VALUE_MAX || fabsf(z.y_max) > VALUE_MAX)
+    {
+        return false;
+    }
+
+    *w = z;
+    return true;
+}
+
+/* ---- Busy spinner ----
+ * While Y1 is being evaluated, a ring of dots spins in the status bar.
+ * It draws straight onto the visible screen (not the hidden buffer),
+ * so it shows up while the old graph is still on screen. */
+
+static uint8_t spin_step;   /* which dot is the bright one */
+
+/* Dot positions around a circle of radius 7, worked out ahead of
+ * time so we don't need sin/cos for every frame */
+static const int8_t spin_dx[SPIN_DOTS] = { 0,  5,  7,  5,  0, -5, -7, -5 };
+static const int8_t spin_dy[SPIN_DOTS] = { -7, -5, 0,  5,  7,  5,  0, -5 };
+
+static void busy_begin(void)
+{
+    gfx_SetDrawScreen();
+    gfx_SetClipRegion(0, 0, GFX_LCD_WIDTH, GFX_LCD_HEIGHT);
+    draw_status("Calculating...");
+    spin_step = 0;
+    busy_step();
+}
+
+static void busy_step(void)
+{
+    /* clear the spinner's square, then draw every dot: the current
+     * one black, the two behind it grey, the rest faded */
+    gfx_SetColor(COLOR_STATUS);
+    gfx_FillRectangle_NoClip(SPIN_X - 9, SPIN_Y - 9, 19, 19);
+
+    for (uint8_t i = 0; i < SPIN_DOTS; i++)
+    {
+        uint8_t behind = (uint8_t)((spin_step - i + SPIN_DOTS) % SPIN_DOTS);
+        if (behind == 0)      gfx_SetColor(COLOR_BLACK);
+        else if (behind <= 2) gfx_SetColor(COLOR_DIM);
+        else                  gfx_SetColor(COLOR_BORDER);
+        gfx_FillRectangle_NoClip(SPIN_X + spin_dx[i] - 1,
+                                 SPIN_Y + spin_dy[i] - 1, 3, 3);
+    }
+
+    spin_step = (uint8_t)((spin_step + 1) % SPIN_DOTS);
+}
+
+static void busy_end(void)
+{
+    gfx_SetDrawBuffer();    /* back to drawing off screen */
 }
 
 /* ---- Halting ---- */
